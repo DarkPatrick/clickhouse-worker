@@ -15,6 +15,24 @@ import pandas as pd
 MAX_SAFE_JS_INT = 2**53 - 1
 SCALAR_SUBQUERY_EMPTY_RESULT_MESSAGE = "Scalar subquery returned empty result"
 SCALAR_SUBQUERY_EMPTY_RESULT_MAX_RETRIES = 5
+# The HTTPS gateway in front of ClickHouse answers 504 after 180 s while the query keeps running.
+# clickhouse_connect then retries the 504 with the same query_id, and the server rejects the retry
+# with QUERY_WITH_SAME_ID_IS_ALREADY_RUNNING (216): a long query never returns and the error looks
+# like a stuck server. The server must stop a SELECT before the gateway does, so a too-long query
+# fails once, fast, with TIMEOUT_EXCEEDED. A SETTINGS clause in the SQL still overrides this.
+DEFAULT_MAX_EXECUTION_TIME_SECONDS = 170
+GATEWAY_TIMEOUT_HINT = (
+    "The query ran longer than the ClickHouse gateway allows (~180 s), so it was stopped. "
+    "Retrying the same query will fail the same way; narrow it instead (shorter date range, "
+    "fewer events, pre-filter before JOIN/IN, sample) or split it into smaller queries."
+)
+_GATEWAY_TIMEOUT_MARKERS = (
+    "code: 159",
+    "timeout_exceeded",
+    "code: 216",
+    "query_with_same_id_is_already_running",
+    "status code 504",
+)
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +83,9 @@ def create_client(config: Optional[ClickHouseConfig] = None):
             password=config.password,
             secure=config.secure,
             verify=config.verify,
+            # A server-side session lets only one query run at a time, so an HTTP retry or a
+            # parallel query fails with SESSION_IS_LOCKED. Nothing here needs session state.
+            autogenerate_session_id=False,
         )
         client.ping()
     except Exception as exc:
@@ -113,8 +134,21 @@ def _is_scalar_subquery_empty_result(exc: Exception) -> bool:
     return SCALAR_SUBQUERY_EMPTY_RESULT_MESSAGE in str(exc)
 
 
+def max_execution_time_seconds() -> int:
+    value = os.environ.get("CLICKHOUSE_MAX_EXECUTION_TIME", "").strip()
+    return int(value) if value else DEFAULT_MAX_EXECUTION_TIME_SECONDS
+
+
+def _query_error_message(exc: Exception) -> str:
+    message = str(exc)
+    normalized = message.casefold()
+    if any(marker in normalized for marker in _GATEWAY_TIMEOUT_MARKERS):
+        return f"{message}\n{GATEWAY_TIMEOUT_HINT}"
+    return message
+
+
 def _query_to_dataframe(client: Any, sql: str) -> pd.DataFrame:
-    result = client.query(sql)
+    result = client.query(sql, settings={"max_execution_time": max_execution_time_seconds()})
     columns = list(result.column_names or [])
     result_rows = list(result.result_rows or [])
     if result_rows:
@@ -167,11 +201,11 @@ def execute_sql(
                     SCALAR_SUBQUERY_EMPTY_RESULT_MAX_RETRIES,
                 )
                 continue
-            raise ClickHouseQueryError(str(exc)) from exc
+            raise ClickHouseQueryError(_query_error_message(exc)) from exc
         except ValueError as exc:
             raise ClickHouseQueryError(f"Invalid response: {exc}") from exc
         except Exception as exc:
-            raise ClickHouseQueryError(f"Unexpected error: {exc}") from exc
+            raise ClickHouseQueryError(f"Unexpected error: {_query_error_message(exc)}") from exc
         finally:
             client.close()
 

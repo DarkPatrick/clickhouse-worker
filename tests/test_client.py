@@ -20,7 +20,11 @@ sys.modules.setdefault("clickhouse_connect", clickhouse_connect)
 sys.modules.setdefault("clickhouse_connect.driver", clickhouse_driver)
 sys.modules.setdefault("clickhouse_connect.driver.exceptions", clickhouse_exceptions)
 
-from clickhouse_worker.client import execute_sql
+from clickhouse_worker.client import (
+    DEFAULT_MAX_EXECUTION_TIME_SECONDS,
+    ClickHouseQueryError,
+    execute_sql,
+)
 
 
 class FakeEmptyResult:
@@ -35,8 +39,9 @@ class FakeEmptyResult:
 class FakeClient:
     closed = False
 
-    def query(self, sql):
+    def query(self, sql, settings=None):
         self.sql = sql
+        self.settings = settings
         return FakeEmptyResult()
 
     def close(self):
@@ -52,6 +57,30 @@ class ExecuteSqlTests(unittest.TestCase):
         self.assertEqual(df.columns.tolist(), ["id"])
         self.assertEqual(df.to_dict("records"), [])
         self.assertTrue(client.closed)
+
+    def test_select_is_stopped_by_the_server_before_the_gateway_timeout(self):
+        client = FakeClient()
+
+        execute_sql("SELECT 1", client_factory=lambda: client)
+
+        self.assertEqual(
+            client.settings, {"max_execution_time": DEFAULT_MAX_EXECUTION_TIME_SECONDS}
+        )
+        self.assertLess(DEFAULT_MAX_EXECUTION_TIME_SECONDS, 180)
+
+    def test_gateway_timeout_errors_say_to_narrow_the_query(self):
+        for server_error in (
+            "Code: 159. DB::Exception: Timeout exceeded: elapsed 170001 ms (TIMEOUT_EXCEEDED)",
+            "Code: 216. DB::Exception: Query with id = x is already running. "
+            "(QUERY_WITH_SAME_ID_IS_ALREADY_RUNNING)",
+        ):
+            class FailingClient(FakeClient):
+                def query(self, sql, settings=None):
+                    raise ClickHouseError(server_error)
+
+            with self.assertRaises(ClickHouseQueryError) as raised:
+                execute_sql("SELECT 1", client_factory=FailingClient)
+            self.assertIn("narrow it", str(raised.exception))
 
 
 if __name__ == "__main__":

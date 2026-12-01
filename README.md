@@ -49,6 +49,7 @@ variables with the `CLICKHOUSE_` prefix.
 | `CLICKHOUSE_PASSWORD` | `""` | Password. |
 | `CLICKHOUSE_SECURE` | `1` | Uses TLS unless set to `0`, `false`, or `no`. |
 | `CLICKHOUSE_VERIFY` | `0` | Verifies TLS certificates only when set to `1`, `true`, or `yes`. |
+| `CLICKHOUSE_MAX_EXECUTION_TIME` | `170` | Seconds after which the server stops an `execute_sql` query. Kept below the 180 s HTTPS gateway timeout: past it the gateway answers 504, the client retries with the same query_id and gets `QUERY_WITH_SAME_ID_IS_ALREADY_RUNNING`. A `SETTINGS max_execution_time = N` clause in the SQL overrides it. |
 
 Example:
 
